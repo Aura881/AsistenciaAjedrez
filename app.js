@@ -17,6 +17,8 @@ const SESSION_KEY = 'ajedrez_upmp_session_v1';
 
 const Data = {
   state: { users: [], sessions: [], attendance: [] },
+  loadedCorrectly: false,
+
   async load() {
     try {
       const snap = await getDoc(doc(db, "ajedrez", "datosGenerales"));
@@ -28,15 +30,28 @@ const Data = {
           attendance: parsed.attendance || []
         };
       }
+      this.loadedCorrectly = true;
+      return true;
     } catch (err) {
       console.error('Error al leer de Firebase:', err);
+      this.loadedCorrectly = false;
+      return false;
     }
   },
+
   async save() {
+    if (!this.loadedCorrectly) {
+      console.error('Guardado bloqueado: los datos no se cargaron correctamente desde Firebase.');
+      toast('Error de conexión: no se pudieron guardar los cambios.', 'error');
+      return false;
+    }
     try {
       await setDoc(doc(db, "ajedrez", "datosGenerales"), this.state);
+      return true;
     } catch (err) {
       console.error('Error al guardar en Firebase:', err);
+      toast('Error al guardar en la nube. Revisa tu conexión.', 'error');
+      return false;
     }
   }
 };
@@ -81,6 +96,7 @@ async function hashPassword(password) {
 let toastTimer = null;
 function toast(msg, type = '') {
   const el = $('#toast');
+  if (!el) return;
   el.textContent = msg;
   el.className = 'toast show ' + type;
   clearTimeout(toastTimer);
@@ -121,24 +137,22 @@ function statusOf(user, session) {
   const rec = recordFor(user.id, session.id);
   if (rec) return rec.estado; // asistencia o justificada
   if (isOpen(session)) return 'pendiente';
-  // SE ELIMINÓ LA LÍNEA QUE PERDONABA LAS FALTAS SI LA CLASE ERA ANTERIOR AL REGISTRO
-  return 'falta'; 
+  return 'falta';
 }
 
 function userStats(user) {
   const out = { asistencias: 0, justificadas: 0, faltas: 0, total: 0, pct: 0 };
-  
+
   Data.state.sessions.forEach((s) => {
     const st = statusOf(user, s);
     if (st === 'asistencia') out.asistencias++;
     else if (st === 'justificada') out.justificadas++;
     else if (st === 'falta') out.faltas++;
   });
-  
-  // EL TOTAL DE CLASES AHORA ES EXACTAMENTE EL TOTAL DE CLASES REGISTRADAS
-  out.total = Data.state.sessions.length; 
+
+  out.total = Data.state.sessions.length;
   out.pct = out.total ? Math.round(((out.asistencias + out.justificadas) / out.total) * 100) : 0;
-  
+
   return out;
 }
 
@@ -384,11 +398,14 @@ function confirmModalHTML(title, text, confirmAct, dataAttrs) {
    5. ACCIONES ASÍNCRONAS
    --------------------------------------------------------------------- */
 async function handleLogin(form) {
-  await Data.load(); // Refresca por si hubo cambios en la web
+  if (!(await Data.load())) return toast('Error de conexión con la base de datos.', 'error');
   const id = form.usuario.value.trim().toLowerCase();
-  const hash = await hashPassword(form.password.value);
+  const rawPass = form.password.value;
+  const hash = await hashPassword(rawPass);
   const user = Data.state.users.find((u) =>
-    (u.correo.toLowerCase() === id || u.matricula.toLowerCase() === id) && u.passHash === hash);
+    (u.correo.toLowerCase() === id || u.matricula.toLowerCase() === id) &&
+    (u.password === rawPass || u.passHash === hash)
+  );
   if (!user) return toast('Credenciales incorrectas.', 'error');
   localStorage.setItem(SESSION_KEY, user.id);
   form.reset();
@@ -403,8 +420,8 @@ async function handleRegister(form) {
   const pass = form.password.value;
   if (pass !== form.password2.value) return toast('Las contraseñas no coinciden.', 'error');
   if (pass.length < 6) return toast('La contraseña debe tener al menos 6 caracteres.', 'error');
-  
-  await Data.load(); 
+
+  if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
   if (Data.state.users.some((u) => u.matricula.toLowerCase() === matricula.toLowerCase()))
     return toast('Esa matrícula ya está registrada.', 'error');
   if (Data.state.users.some((u) => u.correo.toLowerCase() === correo))
@@ -412,11 +429,12 @@ async function handleRegister(form) {
 
   const user = {
     id: uid(), nombre, matricula, correo,
+    password: pass,
     passHash: await hashPassword(pass),
     rol: 'estudiante', creadoEn: Date.now()
   };
   Data.state.users.push(user);
-  await Data.save();
+  if (!(await Data.save())) return;
   localStorage.setItem(SESSION_KEY, user.id);
   form.reset();
   renderAll();
@@ -424,7 +442,7 @@ async function handleRegister(form) {
 }
 
 async function handleGenerateCode(form) {
-  await Data.load();
+  if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
   const minutes = parseInt(form.duracion.value, 10) || 10;
   const now = Date.now();
   Data.state.sessions.forEach((s) => { if (isOpen(s)) s.cerrada = true; });
@@ -432,14 +450,15 @@ async function handleGenerateCode(form) {
     id: uid(), codigo: generateUniquePin(), fecha: todayISO(),
     creadaEn: now, expiraEn: now + minutes * 60000, cerrada: false
   });
-  await Data.save();
+  if (!(await Data.save())) return;
   renderAdmin();
   toast('Código generado.', 'ok');
 }
 
 async function handleMarkAttendance(form) {
-  await Data.load();
+  if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
   const user = currentUser();
+  if (!user) return toast('Sesión expirada. Vuelve a iniciar sesión.', 'error');
   const code = form.codigo.value.trim();
   const session = Data.state.sessions.find((s) => s.codigo === code && isOpen(s));
   if (!session) return toast('Código inválido o expirado.', 'error');
@@ -448,14 +467,14 @@ async function handleMarkAttendance(form) {
     id: uid(), sessionId: session.id, userId: user.id,
     estado: 'asistencia', marcadaEn: Date.now(), manual: false
   });
-  await Data.save();
+  if (!(await Data.save())) return;
   form.reset();
   renderStudent(user);
   toast('Asistencia registrada.', 'ok');
 }
 
 async function setStatus(userId, sessionId, status) {
-  await Data.load();
+  if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
   Data.state.attendance = Data.state.attendance.filter(
     (a) => !(a.userId === userId && a.sessionId === sessionId));
   if (status !== 'falta') {
@@ -467,27 +486,28 @@ async function setStatus(userId, sessionId, status) {
 }
 
 async function handleEditUser(form) {
-  await Data.load();
+  if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
   const u = getUser(form.dataset.uid);
+  if (!u) return toast('Usuario no encontrado.', 'error');
   const nombre = form.nombre.value.trim();
   const matricula = form.matricula.value.trim();
   const correo = form.correo.value.trim().toLowerCase();
-  
+
   if (Data.state.users.some((x) => x.id !== u.id && x.matricula.toLowerCase() === matricula.toLowerCase()))
     return toast('Esa matrícula ya pertenece a otro usuario.', 'error');
   if (Data.state.users.some((x) => x.id !== u.id && x.correo.toLowerCase() === correo))
     return toast('Ese correo ya pertenece a otro usuario.', 'error');
-  
+
   Object.assign(u, { nombre, matricula, correo });
-  
-  const finish = async () => { await Data.save(); closeModal(); renderAll(); toast('Datos actualizados.', 'ok'); };
-  
+
   if (form.password.value) {
+    u.password = form.password.value;
     u.passHash = await hashPassword(form.password.value);
-    await finish();
-  } else {
-    await finish();
   }
+  if (!(await Data.save())) return;
+  closeModal();
+  renderAll();
+  toast('Datos actualizados.', 'ok');
 }
 
 function exportCSV() {
@@ -510,7 +530,7 @@ function exportCSV() {
     return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const csv = [header, ...rows].map((r) => r.map(cell).join(',')).join('\r\n');
-  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }); 
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -556,9 +576,14 @@ function bindEvents() {
           .catch(() => toast('Copia el código manualmente.'));
         break;
       case 'close-code': {
-        await Data.load();
+        if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
         const s = Data.state.sessions.find((x) => x.id === d.sid);
-        if (s) { s.cerrada = true; await Data.save(); renderAdmin(); toast('Código cerrado.'); }
+        if (s) {
+          s.cerrada = true;
+          if (!(await Data.save())) return;
+          renderAdmin();
+          toast('Código cerrado.');
+        }
         break;
       }
       case 'del-session':
@@ -567,10 +592,11 @@ function bindEvents() {
           'confirm-del-session', `data-sid="${d.sid}"`));
         break;
       case 'confirm-del-session':
-        await Data.load();
+        if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
         Data.state.sessions = Data.state.sessions.filter((s) => s.id !== d.sid);
         Data.state.attendance = Data.state.attendance.filter((a) => a.sessionId !== d.sid);
-        await Data.save(); closeModal(); renderAdmin(); toast('Clase eliminada.');
+        if (!(await Data.save())) return;
+        closeModal(); renderAdmin(); toast('Clase eliminada.');
         break;
       case 'justify':
         justifyUserId = d.uid;
@@ -592,10 +618,11 @@ function bindEvents() {
         break;
       }
       case 'confirm-del-user':
-        await Data.load();
+        if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
         Data.state.users = Data.state.users.filter((u) => u.id !== d.uid);
         Data.state.attendance = Data.state.attendance.filter((a) => a.userId !== d.uid);
-        await Data.save(); closeModal(); renderAdmin(); toast('Alumno eliminado.');
+        if (!(await Data.save())) return;
+        closeModal(); renderAdmin(); toast('Alumno eliminado.');
         break;
       case 'export-csv':
         exportCSV();
@@ -644,7 +671,12 @@ function tick() {
    7. ARRANQUE
    --------------------------------------------------------------------- */
 async function init() {
-  await Data.load(); // Carga la DB en la nube antes de pintar la web
+  const ok = await Data.load();
+
+  if (!ok) {
+    alert('Error de conexión: no se pudieron cargar los datos de Firebase. Revisa tu internet o los permisos de la base de datos y recarga la página.');
+    return;
+  }
 
   if (!Data.state.users.some((u) => u.rol === 'admin')) {
     Data.state.users.push({
@@ -652,6 +684,7 @@ async function init() {
       nombre: 'Profesor del Taller',
       matricula: 'ADMIN',
       correo: 'profesor@upmetropolitana.edu.mx',
+      password: 'ajedrez2026',
       passHash: await hashPassword('ajedrez2026'),
       rol: 'admin',
       creadoEn: Date.now()
