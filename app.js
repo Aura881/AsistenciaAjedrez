@@ -441,6 +441,35 @@ async function handleRegister(form) {
   toast('Cuenta creada. ¡Bienvenido al taller!', 'ok');
 }
 
+async function crearRespaldoAutomatico() {
+  const totalClases = Data.state.sessions.length;
+  const backupData = {
+    creadoEn: Date.now(),
+    fecha: fmtDate(Date.now()),
+    totalClases,
+    ...Data.state
+  };
+
+  // 1. Guarda copia en Firebase (colección "respaldos")
+  try {
+    const backupId = `respaldo_${todayISO()}_${totalClases}clases_${Date.now()}`;
+    await setDoc(doc(db, "respaldos", backupId), backupData);
+  } catch (err) {
+    console.error('Error al guardar respaldo en Firebase:', err);
+  }
+
+  // 2. Descarga archivo JSON en tu dispositivo
+  const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `respaldo_ajedrez_${todayISO()}_${totalClases}clases.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function handleGenerateCode(form) {
   if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
   const minutes = parseInt(form.duracion.value, 10) || 10;
@@ -451,8 +480,16 @@ async function handleGenerateCode(form) {
     creadaEn: now, expiraEn: now + minutes * 60000, cerrada: false
   });
   if (!(await Data.save())) return;
+
+  // Respaldo automático cada 2 clases creadas
+  if (Data.state.sessions.length % 2 === 0) {
+    await crearRespaldoAutomatico();
+    toast('Código generado y respaldo automático guardado.', 'ok');
+  } else {
+    toast('Código generado.', 'ok');
+  }
+
   renderAdmin();
-  toast('Código generado.', 'ok');
 }
 
 async function handleMarkAttendance(form) {
