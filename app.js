@@ -1,5 +1,13 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-import { getFirestore, doc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+import {
+  getFirestore,
+  doc,
+  setDoc,
+  getDoc,
+  updateDoc,
+  arrayUnion,
+  onSnapshot
+} from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyArbsSRGXJZ126MCrmpsMLm122pfQNHn6I",
@@ -13,7 +21,11 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
+const DOC_REF = doc(db, "ajedrez", "datosGenerales");
 const SESSION_KEY = 'ajedrez_upmp_session_v1';
+
+// Margen de 3 minutos para compensar relojes desfasados en celulares de alumnos
+const CLOCK_SKEW_MS = 3 * 60 * 1000;
 
 const Data = {
   state: { users: [], sessions: [], attendance: [] },
@@ -21,7 +33,7 @@ const Data = {
 
   async load() {
     try {
-      const snap = await getDoc(doc(db, "ajedrez", "datosGenerales"));
+      const snap = await getDoc(DOC_REF);
       if (snap.exists()) {
         const parsed = snap.data();
         this.state = {
@@ -29,6 +41,8 @@ const Data = {
           sessions: parsed.sessions || [],
           attendance: parsed.attendance || []
         };
+      } else {
+        await setDoc(DOC_REF, this.state);
       }
       this.loadedCorrectly = true;
       return true;
@@ -39,17 +53,33 @@ const Data = {
     }
   },
 
-  async save() {
+  // Guarda únicamente los cambios específicos usando arrayUnion para evitar que los alumnos se sobrescriban entre sí
+  async atomicUpdate(payload) {
     if (!this.loadedCorrectly) {
-      console.error('Guardado bloqueado: los datos no se cargaron correctamente desde Firebase.');
+      toast('Error de conexión: datos no inicializados.', 'error');
+      return false;
+    }
+    try {
+      await updateDoc(DOC_REF, payload);
+      return true;
+    } catch (err) {
+      console.error('Error en actualización atómica:', err);
+      toast('Error al guardar en la nube. Revisa tu conexión.', 'error');
+      return false;
+    }
+  },
+
+  // Usado solo por el administrador para ediciones/eliminaciones completas
+  async saveFullState() {
+    if (!this.loadedCorrectly) {
       toast('Error de conexión: no se pudieron guardar los cambios.', 'error');
       return false;
     }
     try {
-      await setDoc(doc(db, "ajedrez", "datosGenerales"), this.state);
+      await setDoc(DOC_REF, this.state);
       return true;
     } catch (err) {
-      console.error('Error al guardar en Firebase:', err);
+      console.error('Error al guardar estado completo en Firebase:', err);
       toast('Error al guardar en la nube. Revisa tu conexión.', 'error');
       return false;
     }
@@ -129,7 +159,10 @@ function currentUser() {
   return id ? getUser(id) : null;
 }
 
-const isOpen = (s) => !s.cerrada && Date.now() < s.expiraEn;
+// Verifica si la sesión está abierta (incluye opción de tolerancia de reloj para alumnos)
+const isOpen = (s, withTolerance = false) =>
+  !s.cerrada && Date.now() < (s.expiraEn + (withTolerance ? CLOCK_SKEW_MS : 0));
+
 const recordFor = (userId, sessionId) =>
   Data.state.attendance.find((a) => a.userId === userId && a.sessionId === sessionId);
 
@@ -157,7 +190,7 @@ function userStats(user) {
 }
 
 function generateUniquePin() {
-  const active = new Set(Data.state.sessions.filter(isOpen).map((s) => s.codigo));
+  const active = new Set(Data.state.sessions.filter((s) => isOpen(s)).map((s) => s.codigo));
   let pin;
   do {
     if (window.crypto && crypto.getRandomValues) {
@@ -263,7 +296,7 @@ function renderDashboard() {
 }
 
 function renderCodePanel() {
-  const active = Data.state.sessions.filter(isOpen).sort((a, b) => b.creadaEn - a.creadaEn)[0];
+  const active = Data.state.sessions.filter((s) => isOpen(s)).sort((a, b) => b.creadaEn - a.creadaEn)[0];
 
   $('#codigo-actual').innerHTML = active
     ? `<div class="code-display">
@@ -433,8 +466,14 @@ async function handleRegister(form) {
     passHash: await hashPassword(pass),
     rol: 'estudiante', creadoEn: Date.now()
   };
+
+  // Uso de arrayUnion para evitar colisiones si varios alumnos se registran simultáneamente
+  const ok = await Data.atomicUpdate({
+    users: arrayUnion(user)
+  });
+  if (!ok) return;
+
   Data.state.users.push(user);
-  if (!(await Data.save())) return;
   localStorage.setItem(SESSION_KEY, user.id);
   form.reset();
   renderAll();
@@ -450,7 +489,6 @@ async function crearRespaldoAutomatico() {
     ...Data.state
   };
 
-  // 1. Guarda copia en Firebase (colección "respaldos")
   try {
     const backupId = `respaldo_${todayISO()}_${totalClases}clases_${Date.now()}`;
     await setDoc(doc(db, "respaldos", backupId), backupData);
@@ -458,7 +496,6 @@ async function crearRespaldoAutomatico() {
     console.error('Error al guardar respaldo en Firebase:', err);
   }
 
-  // 2. Descarga archivo JSON en tu dispositivo
   const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -479,9 +516,8 @@ async function handleGenerateCode(form) {
     id: uid(), codigo: generateUniquePin(), fecha: todayISO(),
     creadaEn: now, expiraEn: now + minutes * 60000, cerrada: false
   });
-  if (!(await Data.save())) return;
+  if (!(await Data.saveFullState())) return;
 
-  // Respaldo automático cada 2 clases creadas
   if (Data.state.sessions.length % 2 === 0) {
     await crearRespaldoAutomatico();
     toast('Código generado y respaldo automático guardado.', 'ok');
@@ -493,21 +529,55 @@ async function handleGenerateCode(form) {
 }
 
 async function handleMarkAttendance(form) {
-  if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
-  const user = currentUser();
-  if (!user) return toast('Sesión expirada. Vuelve a iniciar sesión.', 'error');
-  const code = form.codigo.value.trim();
-  const session = Data.state.sessions.find((s) => s.codigo === code && isOpen(s));
-  if (!session) return toast('Código inválido o expirado.', 'error');
-  if (recordFor(user.id, session.id)) return toast('Ya registraste tu asistencia en esta clase.', 'error');
-  Data.state.attendance.push({
-    id: uid(), sessionId: session.id, userId: user.id,
-    estado: 'asistencia', marcadaEn: Date.now(), manual: false
-  });
-  if (!(await Data.save())) return;
-  form.reset();
-  renderStudent(user);
-  toast('Asistencia registrada.', 'ok');
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+
+  try {
+    if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
+    const user = currentUser();
+    if (!user) return toast('Sesión expirada. Vuelve a iniciar sesión.', 'error');
+
+    // Limpiar espacios o caracteres no numéricos
+    const code = form.codigo.value.replace(/\D/g, '').trim();
+    if (code.length !== 6) return toast('Ingresa el código de 6 dígitos.', 'error');
+
+    // Busca sesiones con ese código (priorizando abiertas con tolerancia de reloj)
+    const matchingSessions = Data.state.sessions.filter((s) => s.codigo === code);
+    const session = matchingSessions.find((s) => isOpen(s, true));
+
+    if (!session) {
+      return toast('Código inválido o expirado.', 'error');
+    }
+
+    if (recordFor(user.id, session.id)) {
+      return toast('Ya registraste tu asistencia en esta clase.', 'error');
+    }
+
+    const newRecord = {
+      id: uid(),
+      sessionId: session.id,
+      userId: user.id,
+      estado: 'asistencia',
+      marcadaEn: Date.now(),
+      manual: false
+    };
+
+    // SOLUCIÓN PRINCIPAL: arrayUnion añade el registro atómicamente en Firebase
+    // sin sobrescribir las asistencias de otros alumnos que envían el código al mismo tiempo
+    const saved = await Data.atomicUpdate({
+      attendance: arrayUnion(newRecord)
+    });
+
+    if (!saved) return;
+
+    // Recargar estado fresco desde la nube para confirmar y renderizar
+    await Data.load();
+    form.reset();
+    renderStudent(user);
+    toast('Asistencia registrada.', 'ok');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function setStatus(userId, sessionId, status) {
@@ -519,7 +589,7 @@ async function setStatus(userId, sessionId, status) {
       id: uid(), sessionId, userId, estado: status, marcadaEn: Date.now(), manual: true
     });
   }
-  await Data.save();
+  await Data.saveFullState();
 }
 
 async function handleEditUser(form) {
@@ -541,7 +611,7 @@ async function handleEditUser(form) {
     u.password = form.password.value;
     u.passHash = await hashPassword(form.password.value);
   }
-  if (!(await Data.save())) return;
+  if (!(await Data.saveFullState())) return;
   closeModal();
   renderAll();
   toast('Datos actualizados.', 'ok');
@@ -617,7 +687,7 @@ function bindEvents() {
         const s = Data.state.sessions.find((x) => x.id === d.sid);
         if (s) {
           s.cerrada = true;
-          if (!(await Data.save())) return;
+          if (!(await Data.saveFullState())) return;
           renderAdmin();
           toast('Código cerrado.');
         }
@@ -632,7 +702,7 @@ function bindEvents() {
         if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
         Data.state.sessions = Data.state.sessions.filter((s) => s.id !== d.sid);
         Data.state.attendance = Data.state.attendance.filter((a) => a.sessionId !== d.sid);
-        if (!(await Data.save())) return;
+        if (!(await Data.saveFullState())) return;
         closeModal(); renderAdmin(); toast('Clase eliminada.');
         break;
       case 'justify':
@@ -658,7 +728,7 @@ function bindEvents() {
         if (!(await Data.load())) return toast('Error de conexión. Intenta de nuevo.', 'error');
         Data.state.users = Data.state.users.filter((u) => u.id !== d.uid);
         Data.state.attendance = Data.state.attendance.filter((a) => a.userId !== d.uid);
-        if (!(await Data.save())) return;
+        if (!(await Data.saveFullState())) return;
         closeModal(); renderAdmin(); toast('Alumno eliminado.');
         break;
       case 'export-csv':
@@ -705,7 +775,7 @@ function tick() {
 }
 
 /* ---------------------------------------------------------------------
-   7. ARRANQUE
+   7. ARRANQUE Y SINCRONIZACIÓN EN TIEMPO REAL
    --------------------------------------------------------------------- */
 async function init() {
   const ok = await Data.load();
@@ -716,7 +786,7 @@ async function init() {
   }
 
   if (!Data.state.users.some((u) => u.rol === 'admin')) {
-    Data.state.users.push({
+    const defaultAdmin = {
       id: uid(),
       nombre: 'Profesor del Taller',
       matricula: 'ADMIN',
@@ -725,9 +795,27 @@ async function init() {
       passHash: await hashPassword('ajedrez2026'),
       rol: 'admin',
       creadoEn: Date.now()
-    });
-    await Data.save();
+    };
+    await Data.atomicUpdate({ users: arrayUnion(defaultAdmin) });
+    Data.state.users.push(defaultAdmin);
   }
+
+  // Escucha cambios en tiempo real para mantener sincronizados el panel del profesor y alumnos
+  onSnapshot(DOC_REF, (snap) => {
+    if (!snap.exists()) return;
+    const parsed = snap.data();
+    Data.state = {
+      users: parsed.users || [],
+      sessions: parsed.sessions || [],
+      attendance: parsed.attendance || []
+    };
+    Data.loadedCorrectly = true;
+
+    // Solo re-renderizar si no hay un modal abierto para no interrumpir ediciones
+    if ($('#modal').hidden) {
+      renderAll();
+    }
+  });
 
   bindEvents();
   renderAll();
